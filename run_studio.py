@@ -3,30 +3,48 @@
 
 Usage:
     python run_studio.py "your goal here"
+    python run_studio.py --repo <path-or-github-url> "your goal here"
 
 Examples:
     python run_studio.py "write a getting-started guide and export it to PDF"
     python run_studio.py "create a product launch video script with voiceover"
     python run_studio.py "draft a business growth plan and outreach emails"
     python run_studio.py "add a health-check endpoint to the API"
+    python run_studio.py --repo https://github.com/ayushkrishna11111-netizen/AI-AYARA "add a health-check endpoint"
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from typing import Any, Dict
 
+from core.repo_connector import prepare_target_repo
 from core.studio_orchestrator import run_studio_goal
 
 
 def main(argv: list[str] | None = None) -> int:
-    argv = sys.argv[1:] if argv is None else argv
-    if not argv:
-        print('Usage: python run_studio.py "your goal here"', file=sys.stderr)
-        return 2
-    task = " ".join(argv)
-    result: Dict[str, Any] = run_studio_goal(task)
+    parser = argparse.ArgumentParser(
+        prog="run_studio.py",
+        description="Ayara Agent Studio - autonomous multi-agent orchestrator.",
+        usage='python run_studio.py [--repo <path-or-github-url>] "your goal here"',
+    )
+    parser.add_argument(
+        "goal",
+        nargs="+",
+        help="The goal/task for the studio to execute.",
+    )
+    parser.add_argument(
+        "--repo",
+        default=".",
+        help="Target repo path or GitHub URL (default: current directory '.')",
+    )
+    args = parser.parse_args(argv)
+
+    task = " ".join(args.goal)
+    target = prepare_target_repo(args.repo)
+    result: Dict[str, Any] = run_studio_goal(task, repo_root=target)
     print(json.dumps(result, indent=2))
     return 0 if result.get("status") == "success" else 1
 

@@ -17,6 +17,7 @@ from langgraph.graph import StateGraph, START, END
 
 from core.brain_router import ask_brain
 from core.engineering_studio import run_engineering_task
+from core.repo_connector import ensure_feature_branch
 from agents.studio_agents import (
     content_pdf_agent,
     operations_entrepreneur_agent,
@@ -108,13 +109,19 @@ def supervisor_router(state: StudioState) -> Dict[str, Any]:
 
 def engineering_node(state: StudioState) -> Dict[str, Any]:
     try:
+        repo_root = state.get("repo_root", ".")
+        # Isolate engineering work on a safe feature branch before any edits.
+        branch = ensure_feature_branch(repo_root)
         result = run_engineering_task(
-            state["task"], repo_root=state.get("repo_root", ".")
+            state["task"], repo_root=repo_root
         )
         passed = bool(result.get("passed"))
+        summary = str(result.get("summary", ""))
+        if branch:
+            summary = f"[{branch}] {summary}"
         return {
             "status": "success" if passed else "failed",
-            "summary": str(result.get("summary", "")),
+            "summary": summary,
             "artifacts": [result["target_file"]] if result.get("target_file") else [],
             "error": None if passed else str(result.get("summary", "")),
         }

@@ -186,6 +186,8 @@ class _Builder:
         self._guard(path)
         full = self.repo_root / path
         full.parent.mkdir(parents=True, exist_ok=True)
+        if path.endswith(".py") and not content.endswith("\n"):
+            content += "\n"
         full.write_text(content, encoding="utf-8")
 
     def read_target(self) -> Optional[str]:
