@@ -35,9 +35,13 @@ def repo_name_from_url(spec: str) -> str:
 def _run(
     cmd: list[str], cwd: str | Path | None = None, check: bool = True
 ) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        cmd, cwd=str(cwd) if cwd else None, capture_output=True, text=True, check=check
-    )
+    try:
+        return subprocess.run(
+            cmd, cwd=str(cwd) if cwd else None, capture_output=True, text=True, check=check
+        )
+    except subprocess.CalledProcessError as e:
+        err_msg = e.stderr.strip() if e.stderr else str(e)
+        raise RuntimeError(f"Command {' '.join(cmd)} failed with exit code {e.returncode}: {err_msg}") from e
 
 
 def gitignore_ensure() -> None:
@@ -57,8 +61,8 @@ def prepare_target_repo(repo_spec: str = ".") -> str:
 
     GitHub URLs are cloned into ``target_repos/<repo_name>`` (or ``git pull``-ed
     if already present). Local paths are resolved to absolute paths and returned
-    as-is. Non-existent local paths are returned resolved (the caller surfaces
-    any missing-directory error).
+    as-is. If a local path in ``target_repos/`` or a non-existent local path
+    is provided, it is automatically initialized as a fresh local git repository.
     """
     spec = (repo_spec or ".").strip()
     if is_github_url(spec):
@@ -73,7 +77,23 @@ def prepare_target_repo(repo_spec: str = ".") -> str:
                 shutil.rmtree(target)
             _run(["git", "clone", spec, str(target)])
         return str(target.resolve())
-    return str(Path(spec).resolve())
+    
+    path_obj = Path(spec)
+    resolved = path_obj.resolve()
+    # Support initializing a fresh local git repo automatically if a local path in target_repos/
+    # or a non-existent path is specified.
+    if "target_repos" in path_obj.parts or not resolved.exists():
+        resolved.mkdir(parents=True, exist_ok=True)
+        if not (resolved / ".git").is_dir():
+            _run(["git", "init"], cwd=resolved)
+            _run(["git", "config", "user.email", "studio@test.local"], cwd=resolved)
+            _run(["git", "config", "user.name", "studio-test"], cwd=resolved)
+            readme = resolved / "README.md"
+            if not readme.exists():
+                readme.write_text(f"# {resolved.name}\n")
+                _run(["git", "add", "README.md"], cwd=resolved)
+                _run(["git", "commit", "-m", "initial commit"], cwd=resolved)
+    return str(resolved)
 
 
 def ensure_feature_branch(repo_path: str) -> str:
@@ -91,3 +111,4 @@ def ensure_feature_branch(repo_path: str) -> str:
     branch = f"{BRANCH_PREFIX}/{stamp}"
     _run(["git", "-C", str(root), "checkout", "-b", branch])
     return branch
+
