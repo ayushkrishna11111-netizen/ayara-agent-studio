@@ -147,7 +147,11 @@ class _Architect:
             'of exact requirements), and "test_plan" (a list of tests to validate '
             'the change). CRITICAL: only ONE target_file is allowed. Every other '
             "file in the repository is strictly LOCKED and must not be touched. "
-            "Do not include markdown fences, explanations, or extra keys."
+            "Do not include markdown fences, explanations, or extra keys. "
+            "IMPORTANT: Whenever a source file (e.g. `core/<name>.py` or `<pkg>/<name>.py`) "
+            "is created or updated, you MUST also generate a corresponding pytest unit test "
+            "file `tests/test_<name>.py` in the same response. Include this as a requirement "
+            "so the Builder generates the test file alongside the source file."
         )
         user_prompt = (
             f"Goal: {goal}\n\n"
@@ -282,6 +286,52 @@ class _Tester:
                 full.unlink()
         return False, summary
 
+    def _generate_test_content(self, target_file: str) -> str:
+        """Generate pytest unit test content for the given target file.
+
+        Creates a test file `tests/test_<stem>.py` where <stem> is the target file
+        name without the .py extension. The generated tests import the target module
+        and provide runnable unit tests for its public functions/classes.
+        """
+        import re
+        stem = Path(target_file).stem  # e.g. "engineering_studio" from "core/engineering_studio.py"
+        test_file_path = f"tests/test_{stem}.py"
+
+        # Ask the Builder to generate unit tests for the target file
+        builder = _Builder(str(self.repo_root), target_file)
+        current = builder.read_target() or ""
+
+        signatures = _module_signatures(self.repo_root, target_file)
+
+        system_prompt = (
+            "You are the Builder of an anti-hallucination engineering studio. "
+            "Return ONLY the complete pytest test file content for the given target "
+            "file. Output ONLY the file content -- no markdown fences, no explanations. "
+            "The test file must be named `tests/test_<stem>.py` and must import the "
+            "target module and define runnable test functions for all public functions/classes. "
+            "Do not reference or modify any other file."
+        )
+
+        # Build user prompt with target file context
+        current_section = current if current else "(file does not exist yet)"
+
+        requirements = "- Generate pytest unit tests that import and test the target module"
+        if signatures:
+            requirements += f"\n- Use the following read-only signatures as reference:\\n{signatures}"
+
+        user_prompt = (
+            f"Goal: Generate pytest unit tests for {target_file}\\n\\n"
+            f"--- Current contents of {target_file} ---\\n{current_section}\\n\\n"
+            f"--- Read-only signatures of imported modules ---\\n{signatures}\\n\\n"
+            f"--- Requirements ---\\n{requirements}\\n\\n"
+            "Return the complete pytest test file content for tests/test_<stem>.py only."
+        )
+
+        content = builder.build("generate unit tests", {})
+        # Strip any fences if present
+        content = builder._strip_fences(content)
+        return content
+
     def _run_pytest(self) -> Tuple[bool, str]:
         env = os.environ.copy()
         env["PYTHONPATH"] = str(self.repo_root) + os.pathsep + env.get("PYTHONPATH", "")
@@ -298,7 +348,45 @@ class _Tester:
             return False, "pytest executable not found"
         except subprocess.TimeoutExpired:
             return False, "pytest timed out"
+
         output = result.stdout + "\n" + result.stderr
+
+        # pytest exit code 5 means "collected 0 items" - no tests were found.
+        # When this occurs, automatically generate a test file for the target artifact
+        # and re-run pytest before evaluating pass/fail.
+        if result.returncode == 5:
+            # Determine the test file path from the target file
+            target_file = self.builder.target_file
+            stem = Path(target_file).stem
+            test_file_name = f"tests/test_{stem}.py"
+
+            # Check if a test file already exists for this artifact
+            test_file_path = self.repo_root / test_file_name
+            if not test_file_path.exists():
+                # Generate test content using the Builder
+                test_content = self._generate_test_content(target_file)
+                test_file_path.parent.mkdir(parents=True, exist_ok=True)
+                test_file_path.write_text(test_content, encoding="utf-8")
+                output += f"\n\n--- Generated test file: {test_file_name} ---\\n{test_content}"
+
+            # Re-run pytest now that the test file exists
+            try:
+                result = subprocess.run(
+                    ["pytest", "-v"],
+                    cwd=str(self.repo_root),
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    env=env,
+                )
+            except FileNotFoundError:
+                return False, "pytest executable not found"
+            except subprocess.TimeoutExpired:
+                return False, "pytest timed out"
+            output += "\n\n--- Re-run pytest after test generation ---\\n"
+            output += result.stdout + "\n" + result.stderr
+            return result.returncode == 0, output
+
         return result.returncode == 0, output
 
 

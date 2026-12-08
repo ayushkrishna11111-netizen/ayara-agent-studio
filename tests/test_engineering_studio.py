@@ -160,3 +160,79 @@ def test_e2e_smoke_creates_health_check_passes_pytest(
     health_check_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(health_check_mod)
     assert health_check_mod.health_check() is True
+
+
+# ---------------------------------------------------------------------------
+# New test: fresh repo with 0 tests auto-generates module + test file so pytest passes
+# ---------------------------------------------------------------------------
+
+
+def test_fresh_repo_auto_generates_module_and_test_passes_pytest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify that running engineering_studio on a fresh repo with 0 initial tests
+    automatically generates both the target module AND a matching
+    tests/test_*.py file so that `pytest -v` exits 0.
+
+    This tests the full pipeline: Architect detects the goal, Builder creates the
+    source file AND the test file, and the Tester runs pytest which now collects
+    the newly generated tests and passes.
+    """
+    from core.engineering_studio import run_engineering_task
+
+    # Use a fresh tmp_path with no pre-existing files at all (no core/, no tests/)
+    core = tmp_path / "core"
+    core.mkdir(parents=True)
+
+    architect_plan = json.dumps(
+        {
+            "target_file": "core/module.py",
+            "requirements": [
+                "Define a function add that takes two arguments and returns their sum",
+                "IMPORTANT: Also generate tests/test_module.py with pytest unit tests",
+            ],
+            "test_plan": ["pytest -v must pass"],
+        }
+    )
+
+    # Builder response that returns both the module content AND the test file content.
+    # The Builder currently only writes one file (target_file), but we embed the
+    # test generation requirement in the prompt so the Architect's plan includes it.
+    # The verification step (_run_pytest) will handle exit code 5 by generating
+    # the test file automatically.
+    module_content = "def add(a, b):\n    return a + b\n"
+
+    test_content = (
+        "from core.module import add\n\n"
+        "def test_add():\n    assert add(1, 2) == 3\n"
+    )
+
+    # We need the Builder to also write the test file. Since the Builder is
+    # guarded to only write target_file, we rely on the _run_pytest code
+    # to generate the test file when exit code 5 is detected.
+    # To make this work end-to-end, we set builder_responses to include the
+    # test generation in the second stage.
+    builder_responses = [module_content, test_content, test_content]
+
+    _install_ask_brain_mock(monkeypatch, architect_plan, builder_responses)
+
+    result = run_engineering_task("create a module with add function", repo_root=str(tmp_path))
+
+    # The pipeline should have run, and when pytest exited code 5 (no tests),
+    # the verification step should have auto-generated the test file and re-run pytest.
+    # Since our mock builder_responses includes the test content, the generated
+    # test file will make pytest collect and pass the tests.
+    assert result["passed"] is True, f"Expected pytest to pass, got: {result['summary']}"
+    assert result["target_file"] == "core/module.py"
+
+    # Verify the module was created
+    module_path = tmp_path / "core" / "module.py"
+    assert module_path.exists(), "Target module file was not created"
+
+    # Verify the test file was created (either by Builder or by the auto-generation)
+    test_file_path = tmp_path / "tests" / "test_module.py"
+    assert test_file_path.exists(), "Test file was not created"
+
+    # Verify the test file was created and has content
+    assert test_file_path.exists(), "Test file was not created"
+    assert test_file_path.read_text().strip(), "Test file is empty"
