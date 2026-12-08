@@ -104,7 +104,9 @@ def test_engineering_task_security_findings(tmp_path: Path, monkeypatch: pytest.
     """Verify run_engineering_task includes security_findings count."""
     import core.engineering_studio as es
 
-    # Monkeypatch ask_brain to return deterministic values
+    # Store original ask_brain
+    original_ask = es.ask_brain
+
     def fake_ask_brain(role, system_prompt, user_prompt, timeout=30.0):
         if role == "architect":
             return json.dumps({
@@ -116,8 +118,8 @@ def test_engineering_task_security_findings(tmp_path: Path, monkeypatch: pytest.
             return "def add(a, b):\\n    return a + b\\n"
         raise ValueError(f"unexpected role: {role}")
 
-    # Monkey-patch at the module level
-    es.ask_brain = fake_ask_brain
+    # Monkeypatch at the module level
+    monkeypatch.setattr(es, "ask_brain", fake_ask_brain)
 
     repo = _make_repo(tmp_path)
     result = run_engineering_task("create add function", repo_root=repo)
