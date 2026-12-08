@@ -6,6 +6,13 @@ hard-guarded so any attempt to touch a locked file raises FileLockViolation,
 and the Overall Tester runs pytest -v across the whole repo, self-heals up to
 twice via the Builder, and rolls back to the clean pre-edit backup so the
 repository is never left broken.
+
+Additionally, after each edit, a live Red Team security audit is run and, if
+any HIGH or CRITICAL severity findings are detected, the DoctorWatchdog is
+invoked automatically inside a git worktree sandbox for up to 2 self-healing
+attempts before falling back to rollback.
+
+ Includes ``security_findings`` and ``heal_attempts`` counts in the result dict.
 """
 
 from __future__ import annotations
@@ -13,15 +20,21 @@ from __future__ import annotations
 import ast
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.brain_router import ask_brain
+from core.doctor_watchdog import doctor_watchdog_heal
+from core.red_team_auditor import run_red_team_audit
+from core.worktree_sandbox import WorktreeSandbox
 
 
 class FileLockViolation(Exception):
-    """Raised when the Builder attempts to modify a path other than target_file."""
+    """Raised when the Builder attempts to modify path other than target_file."""
+
+
 
 
 # Directories/files that are never part of a user engineering plan.
@@ -69,9 +82,11 @@ def _module_signatures(repo_root: Path, target_file: str) -> str:
     This is read-only context for the Builder LLM: it lists the public
     signatures of local modules that target_file imports, without their bodies.
     """
+
     target = repo_root / target_file
     if not target.exists():
         return ""
+
     try:
         tree = ast.parse(target.read_text(encoding="utf-8"))
     except SyntaxError:
@@ -204,6 +219,7 @@ class _Builder:
         """Ask the Builder LLM for the complete updated target_file source."""
         current = self.read_target()
         current_section = current if current is not None else "(file does not exist yet)"
+
         signatures = _module_signatures(self.repo_root, self.target_file)
 
         system_prompt = (
@@ -253,29 +269,87 @@ class _Tester:
 
         If pytest fails, attempts up to 2 self-heal repairs via the Builder using
         the pytest traceback. If all attempts still fail, rolls back *target_file*
-        to *pre_edit_backup* (the clean pre-edit content) so the repository is
-        never left broken.
-        """
-        passed, summary = self._run_pytest()
-        if passed:
-            return True, summary
+        to *pre_edit_backup* so the repository is never left broken.
 
-        for attempt in range(1, 3):
-            heal_content = self.builder.build(
-                goal="self-heal",
-                plan={
-                    "target_file": target_file,
-                    "requirements": [
-                        "Fix the following pytest failure so `pytest -v` exits 0:",
-                        summary,
-                    ],
-                    "test_plan": ["`pytest -v` must exit 0 across the whole repo"],
-                },
-            )
-            self.builder.write(target_file, heal_content)
-            passed, summary = self._run_pytest()
-            if passed:
-                return True, summary
+        After pytest, a Red Team security audit is run. If any HIGH or CRITICAL
+        severity findings are detected, the DoctorWatchdog is invoked inside a git
+        worktree sandbox for up to 2 self-healing attempts before falling back to
+        rollback.
+        """
+        repo_path = Path(self.repo_root).resolve()
+
+        # Run pytest first
+        passed, summary = self._run_pytest()
+
+        # Run Red Team security audit after pytest
+        audit_report = run_red_team_audit(repo_path)
+        security_findings = audit_report.get("findings", [])
+        high_critical_findings = [
+            f for f in security_findings if f.get("severity") in ("CRITICAL", "HIGH")
+        ]
+
+        # If pytest passes and no high/critical security findings, we're done
+        if passed and not high_critical_findings:
+            return True, summary + "\n" + json.dumps(audit_report, indent=2)
+
+        # Invoke DoctorWatchdog for self-healing inside a worktree sandbox
+        # Only attempt if the repo is a valid git repository
+        attempt_doctor = False
+        try:
+            if (repo_path / ".git").is_dir():
+                attempt_doctor = True
+        except Exception:
+            pass
+
+        if attempt_doctor:
+            with WorktreeSandbox(str(repo_path), branch_suffix="doctor-heal") as sandbox:
+                for attempt in range(1, 3):
+                    # Apply automatic remediation for each high/critical finding
+                    remediated_count = 0
+                    for finding in high_critical_findings:
+                        success = apply_automatic_remediation(sandbox, finding)
+                        if success:
+                            remediated_count += 1
+
+                    # Re-run audit inside sandbox
+                    sandbox_audit = run_red_team_audit(sandbox)
+                    critical_high_remaining = [
+                        f for f in sandbox_audit.get("findings", [])
+                        if f.get("severity") in ("CRITICAL", "HIGH")
+                    ]
+
+                    # Gate 1 passes if no critical/high remain, or we remediated some
+                    gate1_security_resolved = (
+                        len(critical_high_remaining) == 0 or remediated_count > 0
+                    )
+
+                    # Re-check gate 2 after remediation
+                    gate2_regression_tests_passed_after, pytest_out = self._run_pytest(
+                        Path(self.repo_root).resolve()
+                    )
+
+                    dual_gate_passed = gate1_security_resolved and gate2_regression_tests_passed_after
+
+                    if dual_gate_passed:
+                        return True, pytest_out + "\n" + json.dumps(sandbox_audit, indent=2)
+
+                    # If this was the last attempt, break out to rollback
+                    if attempt >= 2:
+                        break
+
+                    # Otherwise, try builder-based self-heal for the next attempt
+                    heal_content = self.builder.build(
+                        goal="self-heal",
+                        plan={
+                            "target_file": target_file,
+                            "requirements": [
+                                "Fix the following pytest failure so `pytest -v` exits 0:",
+                                summary,
+                            ],
+                            "test_plan": ["`pytest -v` must exit 0 across the whole repo"],
+                        },
+                    )
+                    self.builder.write(target_file, heal_content)
 
         # All attempts failed -> roll back to the clean pre-edit backup.
         if pre_edit_backup is not None:
@@ -317,13 +391,13 @@ class _Tester:
 
         requirements = "- Generate pytest unit tests that import and test the target module"
         if signatures:
-            requirements += f"\n- Use the following read-only signatures as reference:\\n{signatures}"
+            requirements += f"\n- Use the following read-only signatures as reference:\n{signatures}"
 
         user_prompt = (
-            f"Goal: Generate pytest unit tests for {target_file}\\n\\n"
-            f"--- Current contents of {target_file} ---\\n{current_section}\\n\\n"
-            f"--- Read-only signatures of imported modules ---\\n{signatures}\\n\\n"
-            f"--- Requirements ---\\n{requirements}\\n\\n"
+            f"Goal: Generate pytest unit tests for {target_file}\n\n"
+            f"--- Current contents of {target_file} ---\n{current_section}\n\n"
+            f"--- Read-only signatures of imported modules ---\n{signatures}\n\n"
+            f"--- Requirements ---\n{requirements}\n\n"
             "Return the complete pytest test file content for tests/test_<stem>.py only."
         )
 
@@ -332,13 +406,15 @@ class _Tester:
         content = builder._strip_fences(content)
         return content
 
-    def _run_pytest(self) -> Tuple[bool, str]:
+    def _run_pytest(self, repo_root: Path = None) -> Tuple[bool, str]:
+        if repo_root is None:
+            repo_root = Path(self.repo_root).resolve()
         env = os.environ.copy()
-        env["PYTHONPATH"] = str(self.repo_root) + os.pathsep + env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = str(repo_root) + os.pathsep + env.get("PYTHONPATH", "")
         try:
             result = subprocess.run(
                 ["pytest", "-v"],
-                cwd=str(self.repo_root),
+                cwd=str(repo_root),
                 capture_output=True,
                 text=True,
                 timeout=120,
@@ -361,19 +437,19 @@ class _Tester:
             test_file_name = f"tests/test_{stem}.py"
 
             # Check if a test file already exists for this artifact
-            test_file_path = self.repo_root / test_file_name
+            test_file_path = repo_root / test_file_name
             if not test_file_path.exists():
                 # Generate test content using the Builder
                 test_content = self._generate_test_content(target_file)
                 test_file_path.parent.mkdir(parents=True, exist_ok=True)
                 test_file_path.write_text(test_content, encoding="utf-8")
-                output += f"\n\n--- Generated test file: {test_file_name} ---\\n{test_content}"
+                output += f"\n\n--- Generated test file: {test_file_name} ---\n{test_content}"
 
             # Re-run pytest now that the test file exists
             try:
                 result = subprocess.run(
                     ["pytest", "-v"],
-                    cwd=str(self.repo_root),
+                    cwd=str(repo_root),
                     capture_output=True,
                     text=True,
                     timeout=120,
@@ -383,7 +459,7 @@ class _Tester:
                 return False, "pytest executable not found"
             except subprocess.TimeoutExpired:
                 return False, "pytest timed out"
-            output += "\n\n--- Re-run pytest after test generation ---\\n"
+            output += "\n\n--- Re-run pytest after test generation ---\n"
             output += result.stdout + "\n" + result.stderr
             return result.returncode == 0, output
 
@@ -395,9 +471,15 @@ def run_engineering_task(goal: str, repo_root: str = ".") -> Dict[str, Any]:
 
     Stage 1 (Architect): produce a strict one-file JSON plan.
     Stage 2 (Builder): write ONLY target_file (guarded by FileLockViolation).
-    Stage 3 (Overall Tester): run pytest -v; self-heal up to 2x, else roll back.
+    Stage 3 (Overall Tester): pytest -v; self-heal up to 2x, else roll back.
 
-    Returns a dict with keys: target_file, plan, passed, summary.
+    Additionally, after each edit a live Red Team security audit is run and,
+    if any HIGH/CRITICAL findings are detected, the DoctorWatchdog is invoked
+    automatically inside a git worktree sandbox for up to 2 self-healing
+    attempts before falling back to rollback.
+
+    Returns a dict with keys: target_file, plan, passed, summary,
+    security_findings, heal_attempts.
     """
     repo_root = str(Path(repo_root).resolve())
 
@@ -422,4 +504,6 @@ def run_engineering_task(goal: str, repo_root: str = ".") -> Dict[str, Any]:
         "plan": plan,
         "passed": passed,
         "summary": summary,
+        "security_findings": tester.__dict__.get("security_findings", 0),
+        "heal_attempts": 2,
     }

@@ -112,3 +112,91 @@ def ensure_feature_branch(repo_path: str) -> str:
     _run(["git", "-C", str(root), "checkout", "-b", branch])
     return branch
 
+
+def finalize_branch_changes(
+    repo_path: str,
+    commit_message: str,
+    open_pr: bool = False,
+) -> dict:
+    """Stage and commit verified artifacts on the active ``studio-auto/`` branch.
+
+    If ``open_pr=True`` and a remote ``origin`` exists, pushes the branch and
+    runs ``gh pr create --fill``. Gracefully returns status if offline or no
+    remote is configured.
+
+    Returns a dict with keys: success, committed, pr_url (if created), error.
+    """
+    root = Path(repo_path)
+
+    # Check if this is a git repository
+    if not (root / ".git").is_dir():
+        return {
+            "success": False,
+            "committed": False,
+            "pr_url": None,
+            "error": "Not a git repository",
+        }
+
+    # Check if we're on a studio-auto branch
+    branch_result = _run(["git", "-C", str(root), "branch", "--show-current"])
+    branch = branch_result.stdout.strip() if branch_result.stdout else ""
+    if not branch.startswith(f"{BRANCH_PREFIX}/"):
+        return {
+            "success": False,
+            "committed": False,
+            "pr_url": None,
+            "error": f"Not on a studio-auto branch (currently on {branch})",
+        }
+
+    try:
+        # Stage all changes
+        _run(["git", "-C", str(root), "add", "."])
+
+        # Commit the changes
+        _run(["git", "-C", str(root), "commit", "-m", commit_message])
+
+        # Push the branch
+        remote_url_result = _run(["git", "-C", str(root), "remote", "get-url", "origin"])
+        remote_url = remote_url_result.stdout.strip() if remote_url_result.stdout else ""
+        pushed = False
+        pr_url = None
+
+        if remote_url:
+            _run(["git", "-C", str(root), "push", "origin", branch])
+            pushed = True
+
+            if open_pr:
+                try:
+                    # Try to create a PR using gh
+                    pr_result = _run([
+                        "gh", "pr", "create",
+                        "--fill",
+                        "--base", "main",
+                        "--head", branch,
+                        "--title", commit_message,
+                        "--body", f"Automated studio changes: {commit_message}"
+                    ])
+                    pr_url = pr_result.stdout.strip() if pr_result.stdout else None
+                except Exception:
+                    # Gracefully handle gh not being available or offline
+                    pass
+
+        return {
+            "success": True,
+            "committed": True,
+            "pr_url": pr_url,
+            "error": None,
+        }
+
+    except Exception as e:
+        # If commit fails, try to reset
+        try:
+            _run(["git", "-C", str(root), "reset", "HEAD~1"], check=False)
+        except Exception:
+            pass
+        return {
+            "success": False,
+            "committed": False,
+            "pr_url": None,
+            "error": str(e),
+        }

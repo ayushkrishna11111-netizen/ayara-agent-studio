@@ -166,7 +166,65 @@ HTML = """<!DOCTYPE html>
     try {
       const res = await fetch('/api/outputs');
       if (!res.ok) return;
-      const files = await res.json();
+      const data = await res.json();
+      const files = data.files || [];
+      const securityAudit = data.security_audit || {};
+      const checkpoint = data.checkpoint || {};
+      
+      // Populate files list
+      artifactsEl.innerHTML = '';
+      (files || []).forEach(a => {
+        const li = document.createElement('li');
+        const name = a.name || a;
+        const url = a.url;
+        li.textContent = name + ' ';
+        if (url) {
+          const link = document.createElement('a');
+          link.href = url;
+          link.download = name;
+          link.textContent = 'Download';
+          li.appendChild(link);
+        } else {
+          const span = document.createElement('span');
+          span.style.color = 'var(--muted)';
+          span.style.fontSize = '0.8rem';
+          span.textContent = '(repo artifact)';
+          li.appendChild(span);
+        }
+        artifactsEl.appendChild(li);
+      });
+      
+      // Display security audit summary
+      const secBadge = document.getElementById('badgeStatus');
+      const findings = securityAudit.findings || [];
+      const highCritical = findings.filter(f => f.severity in ('CRITICAL', 'HIGH'));
+      
+      if (highCritical.length > 0) {
+        secBadge.textContent = `${highCritical.length} HIGH/CRITICAL`;
+        secBadge.className = 'badge badge-bad';
+      } else {
+        secBadge.textContent = 'Secure';
+        secBadge.className = 'badge badge-ok';
+      }
+      
+      // Display checkpoint status
+      const cpStatus = checkpoint.status || 'unknown';
+      const cpBadge = document.createElement('div');
+      cpBadge.className = `badge ${cpStatus === 'success' ? 'badge-ok' : 'badge-bad'}`;
+      cpBadge.textContent = cpStatus;
+      
+      // Show last error if present
+      if (checkpoint.last_error) {
+        const errorDiv = document.createElement('div');
+        errorDiv.className = 'error-box';
+        errorDiv.textContent = `Last error: ${checkpoint.last_error.substring(0, 80)}...`;
+        cpBadge.appendChild(errorDiv);
+      }
+      
+      // Insert checkpoint badge after badgeStatus
+      const existingBadge = document.getElementById('badgeStatus');
+      existingBadge.parentNode.insertBefore(cpBadge, existingBadge.nextSibling);
+      
     } catch (e) { /* ignore */ }
   }
 
@@ -274,7 +332,30 @@ class StudioHandler(BaseHTTPRequestHandler):
                         "url": f"/outputs/{p.name}",
                         "size": p.stat().st_size,
                     })
-        self._send_json(200, files)
+        
+        # Load security audit report
+        security_report = None
+        security_path = OUTPUTS_DIR / "security_audit_report.json"
+        if security_path.is_file():
+            try:
+                security_report = json.loads(security_path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        
+        # Load checkpoint status
+        checkpoint = None
+        checkpoint_path = OUTPUTS_DIR / "studio_checkpoint.json"
+        if checkpoint_path.is_file():
+            try:
+                checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        
+        self._send_json(200, {
+            "files": files,
+            "security_audit": security_report or {},
+            "checkpoint": checkpoint or {},
+        })
 
     def _serve_file(self, name):
         # Prevent path traversal.
