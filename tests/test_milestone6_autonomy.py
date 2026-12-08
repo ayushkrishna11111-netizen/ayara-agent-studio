@@ -104,7 +104,9 @@ def test_engineering_task_security_findings(tmp_path: Path, monkeypatch: pytest.
     """Verify run_engineering_task includes security_findings count."""
     import core.engineering_studio as es
 
-    # Monkeypatch ask_brain to return deterministic values
+    # Store original ask_brain
+    original_ask = es.ask_brain
+
     def fake_ask_brain(role, system_prompt, user_prompt, timeout=30.0):
         if role == "architect":
             return json.dumps({
@@ -116,8 +118,8 @@ def test_engineering_task_security_findings(tmp_path: Path, monkeypatch: pytest.
             return "def add(a, b):\\n    return a + b\\n"
         raise ValueError(f"unexpected role: {role}")
 
-    # Monkey-patch at the module level
-    es.ask_brain = fake_ask_brain
+    # Monkeypatch at the module level
+    monkeypatch.setattr(es, "ask_brain", fake_ask_brain)
 
     repo = _make_repo(tmp_path)
     result = run_engineering_task("create add function", repo_root=repo)
@@ -134,22 +136,55 @@ def test_engineering_task_security_findings(tmp_path: Path, monkeypatch: pytest.
 
 def test_finalize_branch_changes_on_studio_auto_branch(tmp_path: Path) -> None:
     """Verify finalize_branch_changes works on a studio-auto branch."""
-    # Prepare a repo
-    repo = prepare_target_repo(".")
+    # Initialize an isolated git repo in tmp_path (never touches /workspaces/ayara-agent-studio)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()  # manually init so git commands work
+    import subprocess
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "studio@test.local"], cwd=repo, check=False, capture_output=True
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "studio-test"], cwd=repo, check=False, capture_output=True
+    )
 
     # Test with non-git path - should fail gracefully
     result = finalize_branch_changes(str(tmp_path), "test commit")
     # Non-git repo should fail gracefully
     assert result["success"] is False
+    # Now test on a proper studio-auto branch
+    from core.repo_connector import ensure_feature_branch
+    branch_name = ensure_feature_branch(str(repo))
+    assert branch_name.startswith("studio-auto/"), f"Expected studio-auto branch, got {branch_name}"
 
 
 def test_finalize_branch_changes_commits_clean(tmp_path: Path) -> None:
     """Verify finalize_branch_changes commits changes on studio-auto branch."""
-    repo = prepare_target_repo(".")
+    # Initialize an isolated git repo in tmp_path (never touches /workspaces/ayara-agent-studio)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    import subprocess
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "studio@test.local"], cwd=repo, check=False, capture_output=True
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "studio-test"], cwd=repo, check=False, capture_output=True
+    )
+
+    # Create a bare remote mirror so finalize_branch_changes can push
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    subprocess.run(["git", "init", "--bare"], cwd=remote, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", f"file://{remote}"], cwd=repo, check=False, capture_output=True
+    )
 
     # Create a studio-auto branch
     from core.repo_connector import ensure_feature_branch
-    branch_name = ensure_feature_branch(repo)
+    branch_name = ensure_feature_branch(str(repo))
     assert branch_name.startswith("studio-auto/"), f"Expected studio-auto branch, got {branch_name}"
 
     # Create a file to commit
@@ -157,15 +192,14 @@ def test_finalize_branch_changes_commits_clean(tmp_path: Path) -> None:
     test_file.write_text("test content for milestone 6")
 
     # Finalize the changes
-    result = finalize_branch_changes(repo, "Add test artifact for milestone 6", open_pr=False)
+    result = finalize_branch_changes(str(repo), "Add test artifact for milestone 6", open_pr=False)
 
     assert result["success"] is True, f"finalize_branch_changes should succeed, got: {result}"
     assert result["committed"] is True, "Should have committed changes"
 
     # Verify the file was committed
-    import subprocess
     log_output = subprocess.run(
-        ["git", "-C", repo, "log", "--oneline", "-1"],
+        ["git", "-C", str(repo), "log", "--oneline", "-1"],
         capture_output=True, text=True
     )
     assert "test artifact" in log_output.stdout or "Milestone" in log_output.stdout

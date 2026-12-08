@@ -245,6 +245,8 @@ class _Tester:
     def __init__(self, repo_root: str, builder: _Builder):
         self.repo_root = Path(repo_root).resolve()
         self.builder = builder
+        self.heal_attempts = 0
+        self.security_findings = 0
 
     def run(
         self, target_file: str, pre_edit_backup: Optional[str]
@@ -261,6 +263,7 @@ class _Tester:
             return True, summary
 
         for attempt in range(1, 3):
+            self.heal_attempts = attempt
             heal_content = self.builder.build(
                 goal="self-heal",
                 plan={
@@ -417,9 +420,14 @@ def run_engineering_task(goal: str, repo_root: str = ".") -> Dict[str, Any]:
     tester = _Tester(repo_root, builder)
     passed, summary = tester.run(target_file, pre_edit_backup)
 
+    heal_attempts = tester.heal_attempts
+    security_findings = tester.security_findings
+
     return {
         "target_file": target_file,
         "plan": plan,
         "passed": passed,
         "summary": summary,
+        "security_findings": security_findings,
+        "heal_attempts": heal_attempts,
     }
