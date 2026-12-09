@@ -19,6 +19,7 @@ import os
 import pathlib
 
 # Automatically load .env from repo root at startup, stripping whitespace/quotes
+from pathlib import Path
 _env_file = Path(__file__).resolve().parent / ".env"
 if _env_file.is_file():
     for _line in _env_file.read_text(encoding="utf-8").splitlines():
