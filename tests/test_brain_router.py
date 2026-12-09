@@ -128,16 +128,24 @@ def test_deep_role_failover_openrouter_500_then_gemini(mock_client):
     assert client.call_count == 2
 
 
-def test_all_providers_fail_raises_runtime(mock_client):
-    responses = [
-        MockResponse(status_code=429),
-        MockResponse(status_code=429),
-        MockResponse(status_code=429),
-    ]
+def test_all_providers_fail_raises_runtime(mock_client, monkeypatch):
+    # All five failover providers return 429; ask_brain must try each configured
+    # provider and then raise RuntimeError instead of returning a fallback.
+    responses = [MockResponse(status_code=429) for _ in range(5)]
     client = mock_client(responses)
+    monkeypatch.setattr(
+        "core.brain_router.FAST_CHAIN",
+        [
+            ("groq", "m", "https://groq.example", "key-groq"),
+            ("openrouter", "m", "https://openrouter.example", "key-or"),
+            ("gemini", "m", "https://gemini.example", "key-gemini"),
+            ("github", "m", "https://github.example", "key-gh"),
+            ("nvidia", "m", "https://nvidia.example", "key-nvidia"),
+        ],
+    )
     with pytest.raises(RuntimeError, match="All LLM providers failed"):
         ask_brain("connector", "system prompt", "user prompt")
-    assert client.call_count == 3
+    assert client.call_count == 5
 
 
 def test_empty_response_triggers_failover(mock_client):

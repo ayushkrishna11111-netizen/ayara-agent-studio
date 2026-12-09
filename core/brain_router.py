@@ -1,22 +1,31 @@
 """Zero-cost, fault-tolerant LLM router for Ayara Agent Studio.
 
 Provides ask_brain(role, system_prompt, user_prompt) with automatic
-provider failover on HTTP 429, 500, timeout, or empty responses.
+provider failover on HTTP 429, 402, 503, 500, timeout, or empty responses.
 
 Provider chains (first healthy provider wins):
 
 * Fast roles (tester, connector):
-    Groq (openai/gpt-oss-120b) -> OpenRouter (openrouter/free) -> Gemini (gemini-2.5-flash-lite)
+    Groq -> OpenRouter -> Gemini -> GitHub Models -> NVIDIA NIM
 * Deep roles (architect, builder, content):
-    OpenRouter (openrouter/free) -> Gemini (gemini-2.5-flash) -> Groq (openai/gpt-oss-120b)
+    OpenRouter -> Gemini -> Groq -> GitHub Models -> NVIDIA NIM
 
 Environment variables (injected by GitHub Codespaces):
-    GROQ_API_KEY, OPENROUTER_API_KEY, GEMINI_API_KEY
+    GROQ_API_KEY, OPENROUTER_API_KEY, GEMINI_API_KEY, GITHUB_TOKEN, NVIDIA_API_KEY
+
+Rate-limit handling
+------------------
+Providers that return HTTP 429 (rate limited), 402 (payment required) or 503
+(service unavailable) are temporarily *cooled down* (default 60 seconds) so the
+router rotates to the next available provider instead of hammering an exhausted
+one. Cooldown state lives in :data:`_PROVIDER_COOLDOWN` and is keyed by provider
+name.
 """
 
 from __future__ import annotations
 
 import os
+import time
 from typing import List, Optional, Tuple
 
 import httpx
@@ -24,10 +33,24 @@ import httpx
 GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
 OPENROUTER_API_KEY: str = os.getenv("OPENROUTER_API_KEY", "")
 GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
+GITHUB_TOKEN: str = os.getenv("GITHUB_TOKEN", "")
+NVIDIA_API_KEY: str = os.getenv("NVIDIA_API_KEY", "")
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1/chat/completions"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1/chat/completions"
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+GITHUB_BASE_URL = "https://models.github.ai/inference/chat/completions"
+NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+
+# Providers returning these status codes are considered exhausted and cooled down.
+EXHAUSTION_STATUSES = frozenset({429, 402, 503})
+
+# Seconds a provider is cooled down after an exhaustion response.
+COOLDOWN_SECONDS = 60.0
+
+# Provider name -> expiry timestamp (monotonic). Providers whose expiry is in the
+# future are skipped until the cooldown elapses.
+_PROVIDER_COOLDOWN: dict[str, float] = {}
 
 FAST_ROLES = frozenset({"tester", "connector"})
 DEEP_ROLES = frozenset({"architect", "builder", "content"})
@@ -38,13 +61,39 @@ FAST_CHAIN: List[Tuple[str, str, str, str]] = [
     ("groq", "openai/gpt-oss-120b", GROQ_BASE_URL, GROQ_API_KEY),
     ("openrouter", "openrouter/free", OPENROUTER_BASE_URL, OPENROUTER_API_KEY),
     ("gemini", "gemini-2.5-flash-lite", GEMINI_BASE_URL.format(model="gemini-2.5-flash-lite"), GEMINI_API_KEY),
+    ("github", "gpt-4o", GITHUB_BASE_URL, GITHUB_TOKEN),
+    ("nvidia", "meta/llama-3.1-8b-instruct", NVIDIA_BASE_URL, NVIDIA_API_KEY),
 ]
 
 DEEP_CHAIN: List[Tuple[str, str, str, str]] = [
     ("openrouter", "openrouter/free", OPENROUTER_BASE_URL, OPENROUTER_API_KEY),
     ("gemini", "gemini-2.5-flash", GEMINI_BASE_URL.format(model="gemini-2.5-flash"), GEMINI_API_KEY),
     ("groq", "openai/gpt-oss-120b", GROQ_BASE_URL, GROQ_API_KEY),
+    ("github", "gpt-4o", GITHUB_BASE_URL, GITHUB_TOKEN),
+    ("nvidia", "meta/llama-3.1-8b-instruct", NVIDIA_BASE_URL, NVIDIA_API_KEY),
 ]
+
+
+def _mark_exhausted(provider_name: str) -> None:
+    """Record that *provider_name* is exhausted until its cooldown elapses."""
+    _PROVIDER_COOLDOWN[provider_name] = time.monotonic() + COOLDOWN_SECONDS
+
+
+def _is_cooled_down(provider_name: str) -> bool:
+    """Return True if *provider_name* is currently in cooldown."""
+    expiry = _PROVIDER_COOLDOWN.get(provider_name)
+    if expiry is None:
+        return False
+    if time.monotonic() >= expiry:
+        _PROVIDER_COOLDOWN.pop(provider_name, None)
+        return False
+    return True
+
+
+def reset_cooldown() -> None:
+    """Clear all provider cooldown state (mainly for testing)."""
+    _PROVIDER_COOLDOWN.clear()
+
 
 def _get_chain(role: str) -> List[Tuple[str, str, str, str]]:
     """Return the provider failover chain for the given role."""
@@ -62,14 +111,16 @@ def _call_openai_compatible(
     url: str,
     model: str,
     api_key: str,
+    provider_name: str,
     system_prompt: str,
     user_prompt: str,
     timeout: float = 30.0,
 ) -> Optional[str]:
-    """Call Groq or OpenRouter (both expose an OpenAI-compatible chat endpoint).
+    """Call an OpenAI-compatible provider (Groq, OpenRouter, GitHub, NVIDIA).
 
     Returns the assistant message content, or None on any failure so the
-    caller can fall through to the next provider.
+    caller can fall through to the next provider. Responses in
+    :data:`EXHAUSTION_STATUSES` (429, 402, 503) cool the provider down.
     """
     if not api_key:
         return None
@@ -97,7 +148,10 @@ def _call_openai_compatible(
     except (httpx.TimeoutException, httpx.RequestError):
         return None
 
-    if resp.status_code in (429, 500):
+    if resp.status_code in EXHAUSTION_STATUSES:
+        _mark_exhausted(provider_name)
+        return None
+    if resp.status_code == 500:
         return None
 
     try:
@@ -121,6 +175,7 @@ def _call_gemini(
     url: str,
     model: str,
     api_key: str,
+    provider_name: str,
     system_prompt: str,
     user_prompt: str,
     timeout: float = 30.0,
@@ -128,7 +183,8 @@ def _call_gemini(
     """Call the Gemini generateContent endpoint.
 
     Returns the generated text, or None on any failure so the caller can
-    fall through to the next provider.
+    fall through to the next provider. Responses in :data:`EXHAUSTION_STATUSES`
+    cool the provider down.
     """
     if not api_key:
         return None
@@ -150,7 +206,10 @@ def _call_gemini(
     except (httpx.TimeoutException, httpx.RequestError):
         return None
 
-    if resp.status_code in (429, 500):
+    if resp.status_code in EXHAUSTION_STATUSES:
+        _mark_exhausted(provider_name)
+        return None
+    if resp.status_code == 500:
         return None
 
     try:
@@ -206,14 +265,22 @@ def ask_brain(
 
     with httpx.Client() as client:
         for provider_name, model, url, api_key in chain:
+            # Skip providers that are currently cooling down from an exhaustion
+            # response so the router rotates to the next available provider.
+            if _is_cooled_down(provider_name):
+                last_error = f"{provider_name} is cooling down"
+                continue
+
             try:
                 if provider_name == "gemini":
                     result = _call_gemini(
-                        client, url, model, api_key, system_prompt, user_prompt, timeout
+                        client, url, model, api_key, provider_name,
+                        system_prompt, user_prompt, timeout,
                     )
                 else:
                     result = _call_openai_compatible(
-                        client, url, model, api_key, system_prompt, user_prompt, timeout
+                        client, url, model, api_key, provider_name,
+                        system_prompt, user_prompt, timeout,
                     )
             except Exception as exc:
                 last_error = str(exc)
@@ -222,6 +289,9 @@ def ask_brain(
             if result is not None:
                 return result
 
+            # A ``None`` result with no cooldown already recorded means a
+            # non-exhaustion failure (e.g. 500/timeout/empty); move on without
+            # penalizing the provider beyond this attempt.
             last_error = f"{provider_name} returned no usable content"
 
     providers = " -> ".join(p[0] for p in chain)
