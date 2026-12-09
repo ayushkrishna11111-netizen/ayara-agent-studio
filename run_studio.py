@@ -15,6 +15,22 @@ Examples:
 
 from __future__ import annotations
 
+import os
+import pathlib
+
+# Automatically load .env from repo root at startup, stripping whitespace/quotes
+_repo_root = pathlib.Path(__file__).resolve().parent.parent
+for _line in _repo_root.joinpath(".env").read_text(encoding="utf-8").splitlines():
+    _line = _line.strip()
+    if not _line or _line.startswith("#"):
+        continue
+    if "=" not in _line:
+        continue
+    _key, _val = _line.split("=", 1)
+    _key = _key.strip()
+    _val = _val.strip().strip('"').strip("'").strip()
+    os.environ.setdefault(_key, _val)
+
 import argparse
 import json
 import sys

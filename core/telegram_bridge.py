@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import re
 import time
+import traceback
 from typing import Any, Dict
 
 import httpx
@@ -146,9 +147,13 @@ class TelegramBridge:
         if not text:
             return
 
-        blueprint = self.planner.analyze_discussion(text)
-        summary = self._format_blueprint_summary(blueprint)
-        self._reply_text(msg["chat_id"], summary, msg.get("message_id"))
+        try:
+            blueprint = self.planner.analyze_discussion(text)
+            summary = self._format_blueprint_summary(blueprint)
+            self._reply_text(msg["chat_id"], summary, msg.get("message_id"))
+        except Exception as exc:
+            traceback.print_exc()
+            self._reply_text(msg["chat_id"], f"❌ Error: {exc}", msg.get("message_id"))
 
     def _handle_approve(self, msg: Dict[str, Any]) -> None:
         """Handle /approve command - approve and execute blueprint."""
@@ -160,7 +165,8 @@ class TelegramBridge:
 
         try:
             blueprint = self.planner.approve_blueprint(blueprint.plan_id)
-        except ValueError as exc:
+        except Exception as exc:
+            traceback.print_exc()
             self._reply_text(chat_id, f"❌ {exc}", message_id)
             return
 
@@ -175,9 +181,8 @@ class TelegramBridge:
                 else f"❌ Execution failed: {result.get('error', 'unknown')}"
             )
             self._reply_text(chat_id, summary, message_id)
-        except PermissionError as exc:
-            self._reply_text(chat_id, f"❌ {exc}", message_id)
         except Exception as exc:
+            traceback.print_exc()
             self._reply_text(chat_id, f"❌ Execution error: {exc}", message_id)
 
     def _handle_status(self, msg: Dict[str, Any]) -> None:
@@ -256,6 +261,7 @@ class TelegramBridge:
                 continue
 
             text = msg.get("text", "").strip()
+            print(f"📨 Update: chat_id={msg['chat_id']}, text={text!r}", flush=True)
 
             if text == "/approve":
                 self._handle_approve(msg)
