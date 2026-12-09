@@ -114,7 +114,7 @@ HTML = """<!DOCTYPE html>
 <div class="container">
   <header>
     <div class="brand">AYARA<span style="color:var(--muted); font-weight:500;"> AGENT STUDIO</span></div>
-    <div class="tag">&middot; Milestone 4 &middot; External Target Repo Connector &middot; Local Dashboard</div>
+    <div class="tag">&middot; Milestone 5 &middot; Meta-Planner &middot; Local Dashboard</div>
   </header>
   <main>
     <div class="card">
@@ -128,6 +128,23 @@ HTML = """<!DOCTYPE html>
           </div>
           <p class="muted" style="margin-top:8px;">Engineering tasks run on an isolated <code>studio-auto/&lt;timestamp&gt;</code> branch &mdash; the target repo's default branch is never touched.</p>
         </div>
+
+        <div class="card" style="margin-top: 24px; grid-column: 1 / -1;">
+          <h3 style="margin: -8px -8px 16px; padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--border);">Command & Meta-Planner</h3>
+          <div style="min-height: 80px;">
+            <textarea id="command" placeholder="Send plain-English message, /approve, /status, or /qa" style="width:100%;height:80px;background:#0d1320;border:1px solid var(--border);color:var(--text);padding:8px;font-size:0.9rem;"></textarea>
+            <div style="margin-top:8px;display:flex;gap:8px;">
+              <button id="analyzeBtn" class="btn-primary" style="flex:1;">Analyze</button>
+              <button id="approveBtn" style="flex:1;display:none;">Approve & Execute</button>
+              <button id="statusBtn" style="flex:1;display:none;">Status</button>
+              <button id="qaBtn" style="flex:1;display:none;">QA</button>
+            </div>
+          </div>
+          <div id="plannerResult" style="margin-top:12px; max-height: 200px; overflow:auto; border-top: 1px solid var(--border); padding-top: 12px;">
+            <em>Enter a command above to see analysis...</em>
+          </div>
+        </div>
+
         <div class="result" id="result">
           <div style="display:flex; gap:8px; align-items:center; margin-bottom:10px;">
             <span id="badgeRoute" class="badge badge-route">route</span>
@@ -252,6 +269,12 @@ class StudioHandler(BaseHTTPRequestHandler):
 
         if path == "/api/run":
             self._handle_run()
+        elif path == "/api/plan":
+            self._handle_plan()
+        elif path == "/api/approve":
+            self._handle_approve()
+        elif path == "/api/qa":
+            self._handle_qa()
         else:
             self._send_json(404, {"error": "not found"})
 
@@ -334,6 +357,68 @@ class StudioHandler(BaseHTTPRequestHandler):
             "error": result.get("error"),
             "artifacts": artifacts,
         })
+
+    # ------------------------------------------------------------------ plan handler
+    def _handle_plan(self):
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            payload = json.loads(raw.decode("utf-8") or "{}")
+        except json.JSONDecodeError:
+            self._send_json(400, {"error": "invalid JSON body"})
+            return
+
+        command = payload.get("command", "")
+        if not command:
+            self._send_json(400, {"error": "command is required"})
+            return
+
+        from core.meta_planner import MetaPlanner
+        planner = MetaPlanner()
+        blueprint = planner.analyze_discussion(command)
+        self._send_json(200, {"blueprint": blueprint})
+
+    # ------------------------------------------------------------------ approve handler
+    def _handle_approve(self):
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            payload = json.loads(raw.decode("utf-8") or "{}")
+        except json.JSONDecodeError:
+            self._send_json(400, {"error": "invalid JSON body"})
+            return
+
+        command = payload.get("command", "")
+        if not command:
+            self._send_json(400, {"error": "command is required"})
+            return
+
+        from core.meta_planner import MetaPlanner
+        from core.studio_orchestrator import run_studio_goal
+        planner = MetaPlanner()
+        try:
+            blueprint = planner.approve_blueprint(command)
+            result = planner.execute_blueprint(blueprint)
+            self._send_json(200, {"blueprint": blueprint, "result": result})
+        except PermissionError as exc:
+            self._send_json(403, {"error": str(exc)})
+        except Exception as exc:
+            self._send_json(500, {"error": str(exc)})
+
+    # ------------------------------------------------------------------ qa handler
+    def _handle_qa(self):
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            payload = json.loads(raw.decode("utf-8") or "{}")
+        except json.JSONDecodeError:
+            self._send_json(400, {"error": "invalid JSON body"})
+            return
+
+        from core.live_qa_upgrader import LiveQAUpgrader
+        qa = LiveQAUpgrader()
+        results = qa.run_all_scenarios()
+        self._send_json(200, {"results": results})
 
     # ------------------------------------------------------------------ helpers
     def _send_json(self, status: int, payload):
