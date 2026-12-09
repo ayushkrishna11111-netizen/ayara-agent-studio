@@ -147,13 +147,22 @@ class TelegramBridge:
         if not text:
             return
 
+        chat_id = msg["chat_id"]
+        message_id = msg.get("message_id")
+
         try:
+            print("Creating blueprint...", flush=True)
             blueprint = self.planner.analyze_discussion(text)
+            print(f"Saved blueprint {blueprint.plan_id}", flush=True)
             summary = self._format_blueprint_summary(blueprint)
-            self._reply_text(msg["chat_id"], summary, msg.get("message_id"))
         except Exception as exc:
-            traceback.print_exc()
-            self._reply_text(msg["chat_id"], f"❌ Error: {exc}", msg.get("message_id"))
+            print(traceback.format_exc(), flush=True)
+            summary = f"❌ Error: {exc}"
+
+        try:
+            self._reply_text(chat_id, summary, message_id)
+        except Exception as reply_exc:
+            print(f"❌ Failed to send Telegram reply: {reply_exc}", flush=True)
 
     def _handle_approve(self, msg: Dict[str, Any]) -> None:
         """Handle /approve command - approve and execute blueprint."""
@@ -164,9 +173,20 @@ class TelegramBridge:
             return
 
         try:
+            blueprint = self.planner.load_active_blueprint()
+        except Exception as exc:
+            print(traceback.format_exc(), flush=True)
+            self._reply_text(chat_id, f"❌ {exc}", message_id)
+            return
+
+        if blueprint is None:
+            self._reply_text(chat_id, "No active checkpoint to approve.", message_id)
+            return
+
+        try:
             blueprint = self.planner.approve_blueprint(blueprint.plan_id)
         except Exception as exc:
-            traceback.print_exc()
+            print(traceback.format_exc(), flush=True)
             self._reply_text(chat_id, f"❌ {exc}", message_id)
             return
 

@@ -182,6 +182,10 @@ class MetaPlanner:
         except Exception:
             return None
 
+    def load_active_blueprint(self) -> ExecutionBlueprint | None:
+        """Return the stored active blueprint, or ``None`` if none exists."""
+        return self._load()
+
     def approve_blueprint(self, plan_id: str) -> ExecutionBlueprint:
         """Mark the stored blueprint *plan_id* as approved and return it.
 
