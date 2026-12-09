@@ -338,17 +338,17 @@ class _Tester:
 
         requirements = "- Generate pytest unit tests that import and test the target module"
         if signatures:
-            requirements += f"\n- Use the following read-only signatures as reference:\\n{signatures}"
+            requirements += f"\n- Use the following read-only signatures as reference:\n{signatures}"
 
         user_prompt = (
-            f"Goal: Generate pytest unit tests for {target_file}\\n\\n"
-            f"--- Current contents of {target_file} ---\\n{current_section}\\n\\n"
-            f"--- Read-only signatures of imported modules ---\\n{signatures}\\n\\n"
-            f"--- Requirements ---\\n{requirements}\\n\\n"
+            f"Goal: Generate pytest unit tests for {target_file}\n\n"
+            f"--- Current contents of {target_file} ---\n{current_section}\n\n"
+            f"--- Read-only signatures of imported modules ---\n{signatures}\n\n"
+            f"--- Requirements ---\n{requirements}\n\n"
             "Return the complete pytest test file content for tests/test_<stem>.py only."
         )
 
-        content = builder.build("generate unit tests", {})
+        content = ask_brain("builder", system_prompt, user_prompt)
         # Strip any fences if present
         content = builder._strip_fences(content)
         return content
@@ -365,7 +365,7 @@ class _Tester:
         env["PYTHONPATH"] = str(self.repo_root) + os.pathsep + env.get("PYTHONPATH", "")
         try:
             result = subprocess.run(
-                ["pytest", "-v"],
+                ["python", "-m", "pytest", "-v"],
                 cwd=str(self.repo_root),
                 capture_output=True,
                 text=True,
@@ -429,7 +429,7 @@ class _Tester:
         # Re-run pytest now that a test file exists.
         try:
             result = subprocess.run(
-                ["pytest", "-v"],
+                ["python", "-m", "pytest", "-v"],
                 cwd=str(self.repo_root),
                 capture_output=True,
                 text=True,

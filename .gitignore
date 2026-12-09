@@ -1,6 +1,7 @@
 __pycache__/
 .pytest_cache/
 *.py[cod]
+.env
 outputs/
 skills_hub/
 self-upgrade/

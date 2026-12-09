@@ -26,9 +26,22 @@ from __future__ import annotations
 
 import os
 import time
+from pathlib import Path
 from typing import List, Optional, Tuple
 
 import httpx
+
+# Load key=value pairs from a local .env file when the corresponding
+# environment variable is not already set. Uses only stdlib so no extra
+# dependency is required.
+_env_path = Path(__file__).resolve().parent.parent / ".env"
+if _env_path.is_file():
+    for _line in _env_path.read_text(encoding="utf-8").splitlines():
+        _line = _line.strip()
+        if not _line or _line.startswith("#") or "=" not in _line:
+            continue
+        _k, _, _v = _line.partition("=")
+        os.environ.setdefault(_k.strip(), _v.strip())
 
 GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
 OPENROUTER_API_KEY: str = os.getenv("OPENROUTER_API_KEY", "")
