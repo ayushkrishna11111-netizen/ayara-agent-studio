@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import importlib
 from pathlib import Path
 
 import httpx
@@ -24,6 +25,55 @@ from core.policy_guardian import check_path_access, check_network_access, scan_f
 from core.red_team_auditor import run_red_team_audit, audit_file
 from core.skill_connectors import register_repo_skill, SecurityError
 from core.brain_router import _PROVIDER_COOLDOWN, reset_cooldown
+
+
+class MockResponse:
+    def __init__(self, status_code: int = 200, json_data: Optional[dict] = None, text: str = ""):
+        self.status_code = status_code
+        self._json = json_data or {}
+        self.text = text
+
+    def json(self) -> dict:
+        return self._json
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise httpx.HTTPStatusError(
+                f"HTTP {self.status_code}", request=None, response=self
+            )
+
+
+class MockClient:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.call_count = 0
+        self.call_args = []
+
+    def post(self, url, headers=None, json=None, timeout=None):
+        self.call_count += 1
+        self.call_args.append((url, headers, json, timeout))
+        if self.call_count <= len(self.responses):
+            return self.responses[self.call_count - 1]
+        return MockResponse(
+            status_code=200,
+            json_data={"choices": [{"message": {"content": "default-fallback"}}]},
+        )
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+@pytest.fixture
+def mock_client(monkeypatch):
+    def factory(responses):
+        client = MockClient(responses)
+        monkeypatch.setattr("httpx.Client", lambda *a, **kw: client)
+        return client
+
+    return factory
 
 
 def test_meta_planner_analyze_discussion_basic() -> None:
@@ -145,6 +195,104 @@ def test_telegram_bridge_imports() -> None:
     """Test that telegram bridge imports work."""
     from core.telegram_bridge import TelegramBridge
     bridge = TelegramBridge()
+    bridge.close()
+
+
+def test_brain_router_multi_key_429_rotation(mock_client, monkeypatch) -> None:
+    """Test that a 429 on one key rotates to the next key in the same provider's pool."""
+    reset_cooldown()
+    import core.brain_router as br
+
+    monkeypatch.setattr(
+        br,
+        "FAST_CHAIN",
+        [
+            ("groq", "m", "https://groq.example", ["key-1", "key-2"]),
+            ("openrouter", "m", "https://openrouter.example", ["key-or"]),
+            ("gemini", "m", "https://gemini.example", ["key-gemini"]),
+            ("github", "m", "https://github.example", ["key-gh"]),
+            ("nvidia", "m", "https://nvidia.example", ["key-nvidia"]),
+        ],
+    )
+
+    groq_429 = MockResponse(status_code=429)
+    groq_ok = MockResponse(
+        status_code=200,
+        json_data={"choices": [{"message": {"content": "groq-key-2-response"}}]},
+    )
+    # key-1 -> 429 (rotate to key-2), key-2 -> 200 OK
+    client = mock_client([groq_429, groq_ok])
+    result = ask_brain("tester", "system prompt", "user prompt")
+    assert result == "groq-key-2-response"
+    # Both calls went to groq (key rotation), no failover to openrouter.
+    assert client.call_count == 2
+    assert all(args[0] == "https://groq.example" for args in client.call_args)
+
+
+def test_brain_router_multi_key_all_429_failover(mock_client, monkeypatch) -> None:
+    """Test that when every key in a provider's pool is 429, failover to the next provider occurs."""
+    reset_cooldown()
+    import core.brain_router as br
+
+    monkeypatch.setattr(
+        br,
+        "FAST_CHAIN",
+        [
+            ("groq", "m", "https://groq.example", ["key-1", "key-2"]),
+            ("openrouter", "m", "https://openrouter.example", ["key-or"]),
+            ("gemini", "m", "https://gemini.example", ["key-gemini"]),
+            ("github", "m", "https://github.example", ["key-gh"]),
+            ("nvidia", "m", "https://nvidia.example", ["key-nvidia"]),
+        ],
+    )
+
+    responses = [
+        MockResponse(status_code=429),  # groq key-1
+        MockResponse(status_code=429),  # groq key-2
+        MockResponse(
+            status_code=200,
+            json_data={"choices": [{"message": {"content": "openrouter-response"}}]},
+        ),  # openrouter
+    ]
+    client = mock_client(responses)
+    result = ask_brain("tester", "system prompt", "user prompt")
+    assert result == "openrouter-response"
+    assert client.call_count == 3
+    # groq should be cooled down after its whole pool was rate-limited.
+    from core.brain_router import _is_cooled_down
+    assert _is_cooled_down("groq") is True
+
+
+def test_telegram_bridge_multi_chat_id_allowlist(monkeypatch) -> None:
+    """Test that TELEGRAM_ALLOWED_CHAT_ID accepts multiple comma-separated chat IDs."""
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_ID", "7702418243,123456789")
+    import core.telegram_bridge as tb
+    importlib.reload(tb)
+
+    assert 7702418243 in tb._TELEGRAM_ALLOWED_CHAT_IDS
+    assert 123456789 in tb._TELEGRAM_ALLOWED_CHAT_IDS
+    # Backward-compatible alias is the first configured ID.
+    assert tb.TELEGRAM_ALLOWED_CHAT_ID_INT == 7702418243
+
+    bridge = tb.TelegramBridge()
+    assert bridge._is_authorized(7702418243) is True
+    assert bridge._is_authorized(123456789) is True
+    assert bridge._is_authorized(999999999) is False
+    bridge.close()
+
+
+def test_telegram_bridge_single_chat_id_backward_compat(monkeypatch) -> None:
+    """Test that a single chat ID keeps working (backward compatibility)."""
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_ID", "7702418243")
+    import core.telegram_bridge as tb
+    importlib.reload(tb)
+
+    assert tb._TELEGRAM_ALLOWED_CHAT_IDS == {7702418243}
+    assert tb.TELEGRAM_ALLOWED_CHAT_ID_INT == 7702418243
+
+    bridge = tb.TelegramBridge()
+    assert bridge._is_authorized(7702418243) is True
+    assert bridge._is_authorized(111222333) is False
     bridge.close()
 
 

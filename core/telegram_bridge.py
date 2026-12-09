@@ -25,10 +25,25 @@ from core.live_qa_upgrader import LiveQAUpgrader
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_ALLOWED_CHAT_ID = os.getenv("TELEGRAM_ALLOWED_CHAT_ID", "0")
 
-try:
-    TELEGRAM_ALLOWED_CHAT_ID_INT = int(TELEGRAM_ALLOWED_CHAT_ID)
-except (ValueError, TypeError):
-    TELEGRAM_ALLOWED_CHAT_ID_INT = 0
+# ``TELEGRAM_ALLOWED_CHAT_ID`` accepts a comma-separated list of integer chat
+# IDs (e.g. ``7702418243,123456789``). A single ID keeps working as before.
+# Order is preserved; the first configured ID is used as the legacy alias.
+_TELEGRAM_ALLOWED_CHAT_ID_LIST: list[int] = []
+for _part in TELEGRAM_ALLOWED_CHAT_ID.replace(" ", "").split(","):
+    _part = _part.strip()
+    if not _part:
+        continue
+    try:
+        _value = int(_part)
+    except (ValueError, TypeError):
+        continue
+    if _value not in _TELEGRAM_ALLOWED_CHAT_ID_LIST:
+        _TELEGRAM_ALLOWED_CHAT_ID_LIST.append(_value)
+
+_TELEGRAM_ALLOWED_CHAT_IDS: set[int] = set(_TELEGRAM_ALLOWED_CHAT_ID_LIST)
+
+# Backward-compatible alias: the first allowed chat ID (0 if none configured).
+TELEGRAM_ALLOWED_CHAT_ID_INT = _TELEGRAM_ALLOWED_CHAT_ID_LIST[0] if _TELEGRAM_ALLOWED_CHAT_ID_LIST else 0
 
 BASE_URL = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
 
@@ -69,8 +84,8 @@ class TelegramBridge:
         }
 
     def _is_authorized(self, chat_id: int) -> bool:
-        """Check if the chat ID matches the allowed one."""
-        return chat_id == TELEGRAM_ALLOWED_CHAT_ID_INT
+        """Check if the chat ID is in the allowed set."""
+        return chat_id in _TELEGRAM_ALLOWED_CHAT_IDS
 
     def _format_blueprint_summary(self, blueprint: Any) -> str:
         """Format a blueprint summary for Telegram reply."""
