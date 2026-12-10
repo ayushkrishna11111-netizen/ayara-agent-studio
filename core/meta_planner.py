@@ -202,26 +202,6 @@ class MetaPlanner:
         self._save(blueprint)
         return blueprint
 
-
-
-def _slug(text: str, max_len: int = 40) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
-    return slug[:max_len].rstrip("-") or "plan"
-
-
-def _split_sentences(text: str) -> list[str]:
-    text = text.strip()
-    if not text:
-        return []
-    parts = re.split(r"(?<=[.!?])\s+", text)
-    return [p.strip() for p in parts if p.strip()]
-
-
-def _contains_any(text: str, keywords: tuple[str, ...]) -> bool:
-    low = text.lower()
-    return any(k in low for k in keywords)
-
-
     def execute_blueprint(self, blueprint: ExecutionBlueprint, auto_qa: bool = True) -> dict[str, Any]:
         """Execute an approved blueprint.
 
@@ -293,6 +273,25 @@ def _contains_any(text: str, keywords: tuple[str, ...]) -> bool:
             "concise structured plan with priorities and tasks.",
             raw_text,
         )
+
+
+def _slug(text: str, max_len: int = 40) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return slug[:max_len].rstrip("-") or "plan"
+
+
+def _split_sentences(text: str) -> list[str]:
+    text = text.strip()
+    if not text:
+        return []
+    parts = re.split(r"(?<=[.!?])\s+", text)
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _contains_any(text: str, keywords: tuple[str, ...]) -> bool:
+    low = text.lower()
+    return any(k in low for k in keywords)
+
 
 def _counter() -> Callable[[], int]:
     i = 0

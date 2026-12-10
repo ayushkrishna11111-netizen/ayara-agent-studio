@@ -140,3 +140,72 @@ def test_plain_message_failure_replies_exact_error(
     out = capfd.readouterr().out
     assert "Traceback" in out
     assert "RuntimeError" in out
+
+
+def test_approve_end_to_end_approves_and_executes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``/approve`` end-to-end: creates, approves, and executes a blueprint."""
+    _isolate_blueprint_store(monkeypatch, tmp_path)
+    _authorize_chat(monkeypatch)
+
+    bridge = _make_bridge()
+    bridge.planner = MetaPlanner()
+
+    # Create a blueprint with only human tasks (no autonomous AI tasks) so
+    # execute_blueprint returns success without running the orchestrator.
+    text = (
+        "Please review the design document and send the stakeholder email."
+    )
+    blueprint = bridge.planner.analyze_discussion(text)
+    assert not blueprint.approved
+
+    # Mock run_studio_goal to avoid real work (no AI tasks means it won't be
+    # called anyway, but be safe).
+    from core import studio_orchestrator
+
+    monkeypatch.setattr(studio_orchestrator, "run_studio_goal", lambda *a, **k: {"status": "success"})
+
+    bridge._handle_approve({"chat_id": ALLOWED_CHAT_ID, "message_id": 10})
+
+    # Three replies: approving, approved+executing, final result.
+    assert len(bridge._client.sent) == 3
+
+    sent1 = bridge._client.sent[0]
+    assert sent1["chat_id"] == ALLOWED_CHAT_ID
+    assert "Approving blueprint" in sent1["text"]
+
+    sent2 = bridge._client.sent[1]
+    assert sent2["chat_id"] == ALLOWED_CHAT_ID
+    assert "approved" in sent2["text"]
+    assert "Executing pipeline" in sent2["text"]
+
+    sent3 = bridge._client.sent[2]
+    assert sent3["chat_id"] == ALLOWED_CHAT_ID
+    assert "success" in sent3["text"]
+    assert blueprint.plan_id in sent3["text"]
+
+    # Blueprint on disk must now be marked approved.
+    stored = json.loads(
+        (tmp_path / "outputs" / "active_blueprint.json").read_text(encoding="utf-8")
+    )
+    assert stored["approved"] is True
+
+
+def test_execute_blueprint_requires_approval(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``execute_blueprint`` on an unapproved blueprint raises PermissionError."""
+    _isolate_blueprint_store(monkeypatch, tmp_path)
+    _authorize_chat(monkeypatch)
+
+    bridge = _make_bridge()
+    bridge.planner = MetaPlanner()
+
+    text = "Write a quick script to deploy the app."
+    blueprint = bridge.planner.analyze_discussion(text)
+    assert not blueprint.approved
+
+    # Calling execute_blueprint directly on an unapproved blueprint must raise.
+    with pytest.raises(PermissionError, match="not approved"):
+        bridge.planner.execute_blueprint(blueprint)

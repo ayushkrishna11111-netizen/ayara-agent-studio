@@ -183,27 +183,47 @@ class TelegramBridge:
             self._reply_text(chat_id, "No active checkpoint to approve.", message_id)
             return
 
+        self._reply_text(
+            chat_id, f"🔄 Approving blueprint `{blueprint.plan_id}`...", message_id
+        )
+
         try:
             blueprint = self.planner.approve_blueprint(blueprint.plan_id)
         except Exception as exc:
             print(traceback.format_exc(), flush=True)
-            self._reply_text(chat_id, f"❌ {exc}", message_id)
+            self._reply_text(chat_id, f"❌ Approval failed: {exc}", message_id)
             return
 
-        try:
-            from core.studio_orchestrator import run_studio_goal
+        self._reply_text(
+            chat_id,
+            f"✅ Blueprint `{blueprint.plan_id}` approved. Executing pipeline...",
+            message_id,
+        )
 
+        try:
             result = self.planner.execute_blueprint(blueprint)
             status = result.get("status", "unknown")
-            summary = (
-                f"✅ Blueprint executed: {status}"
-                if status == "success"
-                else f"❌ Execution failed: {result.get('error', 'unknown')}"
-            )
+            task_results = result.get("results", [])
+            lines: list[str] = []
+            lines.append(f"*Blueprint*: `{blueprint.plan_id}`")
+            lines.append(f"*Status*: {status}")
+            for tr in task_results:
+                lines.append(
+                    f"• Task {tr.get('task', '?')}: {tr.get('title', 'unknown')}"
+                )
+                if "qa" in tr:
+                    for q in tr["qa"]:
+                        lines.append(f"  QA {q.get('name', '?')}: {q.get('status', '?')}")
+            if "error" in result:
+                lines.append(f"*Error*: {result['error']}")
+            summary = "\n".join(lines)
             self._reply_text(chat_id, summary, message_id)
         except Exception as exc:
-            traceback.print_exc()
-            self._reply_text(chat_id, f"❌ Execution error: {exc}", message_id)
+            tb = traceback.format_exc()
+            print(tb, flush=True)
+            self._reply_text(
+                chat_id, f"❌ Execution error:\n```\n{tb}\n```", message_id
+            )
 
     def _handle_status(self, msg: Dict[str, Any]) -> None:
         """Handle /status command - report live checkpoint status."""
