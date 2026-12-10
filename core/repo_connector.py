@@ -7,6 +7,7 @@ repo's default branch directly.
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from datetime import datetime, timezone
@@ -56,13 +57,24 @@ def gitignore_ensure() -> None:
         fh.write("target_repos/\n")
 
 
+def _github_auth_url(spec: str) -> str:
+    """Insert GITHUB_TOKEN / GH_TOKEN into a GitHub HTTPS clone URL if set."""
+    token = os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN", "")
+    if not token or not spec.startswith("https://github.com/"):
+        return spec
+    # https://github.com/owner/repo -> https://<token>@github.com/owner/repo
+    return spec.replace("https://github.com/", f"https://{token}@github.com/", 1)
+
+
 def prepare_target_repo(repo_spec: str = ".") -> str:
     """Resolve *repo_spec* to an absolute local target-repo path.
 
     GitHub URLs are cloned into ``target_repos/<repo_name>`` (or ``git pull``-ed
-    if already present). Local paths are resolved to absolute paths and returned
-    as-is. If a local path in ``target_repos/`` or a non-existent local path
-    is provided, it is automatically initialized as a fresh local git repository.
+    if already present). ``GITHUB_TOKEN`` / ``GH_TOKEN`` is used for
+    authentication when set. Local paths are resolved to absolute paths and
+    returned as-is. If a local path in ``target_repos/`` or a non-existent local
+    path is provided, it is automatically initialized as a fresh local git
+    repository.
     """
     spec = (repo_spec or ".").strip()
     if is_github_url(spec):
@@ -70,12 +82,13 @@ def prepare_target_repo(repo_spec: str = ".") -> str:
         TARGET_REPOS_DIR.mkdir(parents=True, exist_ok=True)
         name = repo_name_from_url(spec)
         target = TARGET_REPOS_DIR / name
+        clone_url = _github_auth_url(spec)
         if target.exists() and (target / ".git").is_dir():
             _run(["git", "-C", str(target), "pull", "--ff-only"])
         else:
             if target.exists():
                 shutil.rmtree(target)
-            _run(["git", "clone", spec, str(target)])
+            _run(["git", "clone", clone_url, str(target)])
         return str(target.resolve())
     
     path_obj = Path(spec)

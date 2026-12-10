@@ -291,7 +291,12 @@ class TelegramBridge:
 
         for update in updates:
             current_id = update.get("update_id", 0)
-            self._last_update_id = max(self._last_update_id, current_id + 1)
+            # Track the last *processed* update_id so the next poll's
+            # ``offset = _last_update_id + 1`` resumes right after it without
+            # skipping an update_id (off-by-one: storing ``current_id + 1`` here
+            # and then adding another ``+ 1`` when building the offset skipped
+            # exactly one update per poll cycle).
+            self._last_update_id = max(self._last_update_id, current_id)
 
             msg = self._extract_message(update)
             if msg is None:

@@ -17,6 +17,7 @@ from typing import Any, Callable
 
 from core.brain_router import ask_brain
 from core.live_qa_upgrader import LiveQAUpgrader
+from core.repo_connector import prepare_target_repo
 from core.studio_checkpoint import StudioCheckpoint
 from core.studio_orchestrator import run_studio_goal
 

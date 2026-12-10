@@ -209,3 +209,67 @@ def test_execute_blueprint_requires_approval(
     # Calling execute_blueprint directly on an unapproved blueprint must raise.
     with pytest.raises(PermissionError, match="not approved"):
         bridge.planner.execute_blueprint(blueprint)
+
+
+_REQUEST = httpx.Request("GET", "http://telegram.example.org/getUpdates")
+
+
+def _response(payload: dict) -> httpx.Response:
+    """Build an httpx response whose ``raise_for_status()`` is a safe no-op on 200."""
+    return httpx.Response(200, json=payload, request=_REQUEST)
+
+
+class _OffsetCapturingClient:
+    """Fake httpx.Client that records every getUpdates ``offset`` parameter."""
+
+    def __init__(self, first_batch: list[dict]) -> None:
+        self.first_batch = list(first_batch)
+        self.offsets: list[object] = []
+        self.calls = 0
+
+    def get(self, url: str, params: dict | None = None, **kwargs: object) -> httpx.Response:
+        self.calls += 1
+        self.offsets.append(params.get("offset") if params else None)
+        if self.calls == 1:
+            return _response({"ok": True, "result": self.first_batch})
+        return _response({"ok": True, "result": []})
+
+    def post(self, url: str, data: dict | None = None, **kwargs: object) -> httpx.Response:
+        return _response({"ok": True})
+
+    def close(self) -> None:
+        return None
+
+
+def test_process_once_offset_does_not_skip_updates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """getUpdates offset must resume right after the last processed update_id.
+
+    Polling with ``offset = last_processed_id + 1`` must not skip an update_id.
+    The bridge currently stores ``current_id + 1`` as ``_last_update_id`` and then
+    adds another ``+ 1`` when building the offset, skipping one update per cycle.
+    """
+    _authorize_chat(monkeypatch)
+
+    batch = [
+        {"update_id": 5, "message": {"message_id": 1, "chat": {"id": ALLOWED_CHAT_ID}, "text": "hi"}},
+        {"update_id": 6, "message": {"message_id": 2, "chat": {"id": ALLOWED_CHAT_ID}, "text": "hi"}},
+        {"update_id": 7, "message": {"message_id": 3, "chat": {"id": ALLOWED_CHAT_ID}, "text": "hi"}},
+    ]
+    client = _OffsetCapturingClient(batch)
+
+    bridge = _make_bridge()
+    bridge._client = client
+    # Plain messages are handled, but no blueprint store is needed; use a dummy
+    # planner so analyze_discussion does not touch the real outputs dir.
+    bridge.planner = MetaPlanner()
+
+    bridge.process_once()  # processes update_ids 5, 6, 7
+    bridge.process_once()  # next poll must resume at update_id 8
+
+    # First poll starts at offset 1 (nothing processed yet).
+    assert client.offsets[0] == 1
+    # After processing 5, 6, 7 the next offset must be 8 (7 + 1), never 9.
+    assert client.offsets[1] == 8, f"expected next offset 8, got {client.offsets[1]!r}"
+    assert bridge._last_update_id == 7
