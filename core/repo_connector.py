@@ -8,6 +8,7 @@ repo's default branch directly.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 from datetime import datetime, timezone
@@ -17,6 +18,15 @@ TARGET_REPOS_DIR = Path("target_repos")
 BRANCH_PREFIX = "studio-auto"
 GITHUB_URL_PREFIXES = ("https://github.com/", "git@github.com:")
 
+# Match a GitHub HTTPS URL or scp-style string and capture the full
+# ``owner/repo`` (and, in a second group, the bare repo name). Hyphens are
+# explicitly allowed so names like ``AI-AYARA`` are captured intact rather
+# than being truncated at the first hyphen.
+_GITHUB_URL_RE = re.compile(
+    r"^(?:https://github\.com/|git@github\.com:)"
+    r"(?P<owner>[A-Za-z0-9._-]+)/(?P<repo>[A-Za-z0-9._-]+?)(?:\.git)?/?$"
+)
+
 
 def is_github_url(spec: str) -> bool:
     """Return True if *spec* looks like a GitHub repository URL."""
@@ -24,13 +34,17 @@ def is_github_url(spec: str) -> bool:
 
 
 def repo_name_from_url(spec: str) -> str:
-    """Derive the repository name from a GitHub URL or scp-style string."""
-    s = spec.removesuffix(".git")
-    if s.startswith("git@github.com:"):
-        s = s.split(":", 1)[1]
-    else:
-        s = s.removeprefix("https://github.com/")
-    return s.rstrip("/").split("/")[-1]
+    """Derive the repository name from a GitHub URL or scp-style string.
+
+    The full repository name (including any hyphens, e.g. ``AI-AYARA``) is
+    returned intact -- it is never truncated at a hyphen.
+    """
+    s = spec.strip().removesuffix(".git").rstrip("/")
+    m = _GITHUB_URL_RE.match(s)
+    if m:
+        return m.group("repo")
+    # Fallback for any non-GitHub spec: use the final path segment.
+    return s.split("/")[-1] or spec
 
 
 def _run(

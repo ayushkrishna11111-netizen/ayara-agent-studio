@@ -17,7 +17,7 @@ from typing import Any, Callable
 
 from core.brain_router import ask_brain
 from core.live_qa_upgrader import LiveQAUpgrader
-from core.repo_connector import prepare_target_repo
+from core.repo_connector import GITHUB_URL_PREFIXES, prepare_target_repo, repo_name_from_url
 from core.studio_checkpoint import StudioCheckpoint
 from core.studio_orchestrator import run_studio_goal
 
@@ -113,6 +113,9 @@ class MetaPlanner:
         (``outputs/active_blueprint.json``) with ``approved = False``.
         """
         default_repo = default_repo or "."
+        # Route tasks into target_repos/<full_repo_name> when the discussion
+        # names a GitHub repository (hyphens kept intact).
+        default_repo = self.extract_target_repo_dir(raw_text, default_repo)
         sentences = _split_sentences(raw_text)
         if not sentences:
             sentences = [raw_text.strip()]
@@ -174,6 +177,30 @@ class MetaPlanner:
     def _save(self, blueprint: ExecutionBlueprint) -> None:
         OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
         BLUEPRINT_FILE.write_text(json.dumps(blueprint.to_dict(), indent=2) + "\n", encoding="utf-8")
+
+    @staticmethod
+    def extract_target_repo_dir(raw_text: str, default_repo: str = ".") -> str:
+        """Return ``target_repos/<repo_name>`` for a GitHub URL found in *raw_text*.
+
+        Scans *raw_text* for any GitHub HTTPS / scp-style URL and derives the
+        full repository name (hyphens kept intact) via
+        :func:`core.repo_connector.repo_name_from_url`. Returns
+        ``target_repos/<name>`` when a URL is found, otherwise *default_repo*.
+        """
+        for prefix in GITHUB_URL_PREFIXES:
+            start = raw_text.find(prefix)
+            while start != -1:
+                # Take the substring starting at the URL and grab the first
+                # whitespace-delimited token as the candidate URL.
+                candidate = raw_text[start:].split(None, 1)[0]
+                # Strip common trailing punctuation.
+                candidate = candidate.rstrip(".,);]\"'")
+                if repo_name_from_url(candidate) != candidate:
+                    name = repo_name_from_url(candidate)
+                    return str(Path("target_repos") / name)
+                # Look for the next occurrence of the same prefix.
+                start = raw_text.find(prefix, start + len(prefix))
+        return default_repo
 
     def _load(self) -> ExecutionBlueprint | None:
         if not BLUEPRINT_FILE.is_file():

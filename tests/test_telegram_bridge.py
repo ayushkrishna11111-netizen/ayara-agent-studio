@@ -160,16 +160,25 @@ def test_approve_end_to_end_approves_and_executes(
     blueprint = bridge.planner.analyze_discussion(text)
     assert not blueprint.approved
 
-    # Mock run_studio_goal to avoid real work (no AI tasks means it won't be
-    # called anyway, but be safe).
+    # Mock run_studio_goal to avoid real work (no autonomous AI tasks means it
+    # won't be called anyway, but be safe).
     from core import studio_orchestrator
 
     monkeypatch.setattr(studio_orchestrator, "run_studio_goal", lambda *a, **k: {"status": "success"})
 
     bridge._handle_approve({"chat_id": ALLOWED_CHAT_ID, "message_id": 10})
 
+    # The /handle_approve starts execution in a background thread so that
+    # /status stays responsive. Wait for the final summary message.
+    import time
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if len(bridge._client.sent) >= 3:
+            break
+        time.sleep(0.1)
+
     # Three replies: approving, approved+executing, final result.
-    assert len(bridge._client.sent) == 3
+    assert len(bridge._client.sent) >= 3, f"Expected 3+ messages, got {len(bridge._client.sent)}"
 
     sent1 = bridge._client.sent[0]
     assert sent1["chat_id"] == ALLOWED_CHAT_ID

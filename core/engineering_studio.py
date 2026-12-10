@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.brain_router import ask_brain
+from core.superpowers_skills import format_skills_prompt
 
 
 class FileLockViolation(Exception):
@@ -170,6 +171,7 @@ class _Architect:
             "is created or updated, you MUST also generate a corresponding pytest unit test "
             "file `tests/test_<name>.py` in the same response. Include this as a requirement "
             "so the Builder generates the test file alongside the source file."
+            + format_skills_prompt(("writing-plans",))
         )
         user_prompt = (
             f"Goal: {goal}\n\n"
@@ -231,6 +233,7 @@ class _Builder:
             "Architect's requirements. Return the COMPLETE updated source code for "
             "target_file only. Output ONLY the file content -- no markdown fences, "
             "no explanations. Do not reference or modify any other file."
+            + format_skills_prompt(("test-driven-development", "verification-before-completion"))
         )
         requirements = "\n".join(f"- {r}" for r in plan.get("requirements", []))
         user_prompt = (

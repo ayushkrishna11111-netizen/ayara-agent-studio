@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import time
 import traceback
 from typing import Any, Dict
@@ -60,6 +61,9 @@ class TelegramBridge:
         self.qa_upgrader = LiveQAUpgrader()
         self._last_update_id: int = 0
         self._client = httpx.Client(timeout=GET_UPDATES_TIMEOUT)
+        # Serializes access to ``self._client`` so the background approval
+        # execution thread and the polling loop never send concurrently.
+        self._client_lock = threading.Lock()
 
     def _get_updates(self, offset: int | None = None) -> Dict[str, Any]:
         """Fetch updates from Telegram getUpdates API."""
@@ -130,7 +134,12 @@ class TelegramBridge:
         return "\n".join(lines)
 
     def _reply_text(self, chat_id: int, text: str, reply_to_message_id: int | None = None) -> None:
-        """Send a text message back to the Telegram chat."""
+        """Send a text message back to the Telegram chat.
+
+        Safe to call from any thread: access to the shared HTTP client is
+        serialized with :attr:`_client_lock` so the background approval
+        execution thread and the polling loop never send concurrently.
+        """
         params: Dict[str, Any] = {
             "chat_id": chat_id,
             "text": text,
@@ -139,7 +148,8 @@ class TelegramBridge:
         if reply_to_message_id is not None:
             params["reply_to_message_id"] = reply_to_message_id
 
-        self._client.post(f"{BASE_URL}/sendMessage", data=params)
+        with self._client_lock:
+            self._client.post(f"{BASE_URL}/sendMessage", data=params)
 
     def _handle_plain_message(self, msg: Dict[str, Any]) -> None:
         """Handle a plain-English message via MetaPlanner."""
@@ -165,7 +175,13 @@ class TelegramBridge:
             print(f"❌ Failed to send Telegram reply: {reply_exc}", flush=True)
 
     def _handle_approve(self, msg: Dict[str, Any]) -> None:
-        """Handle /approve command - approve and execute blueprint."""
+        """Handle /approve command - approve and execute blueprint.
+
+        Approval is persisted synchronously, but the (potentially long)
+        pipeline execution runs in a background thread so that /status and
+        other commands stay responsive while it runs. A final completion
+        summary is always sent to Telegram once execution finishes.
+        """
         chat_id = msg["chat_id"]
         message_id = msg.get("message_id")
 
@@ -196,34 +212,87 @@ class TelegramBridge:
 
         self._reply_text(
             chat_id,
-            f"✅ Blueprint `{blueprint.plan_id}` approved. Executing pipeline...",
+            f"✅ Blueprint `{blueprint.plan_id}` approved. Executing pipeline in background...",
             message_id,
         )
 
+        # Run the potentially long execution off the polling loop so /status
+        # keeps responding. The thread always sends a final completion summary.
+        thread = threading.Thread(
+            target=self._run_approve_in_background,
+            args=(chat_id, message_id, blueprint),
+            daemon=True,
+            name=f"approve-{blueprint.plan_id[:8]}",
+        )
+        thread.start()
+
+    def _run_approve_in_background(
+        self, chat_id: int, message_id: int | None, blueprint: Any
+    ) -> None:
+        """Execute an approved blueprint and send a final Telegram summary.
+
+        Runs on a background thread. The final summary always includes
+        ``status``, ``repo``, ``branch``, ``completed_steps`` and any
+        ``last_error``.
+        """
+        # Execute the pipeline (may be long-running / LLM-backed).
         try:
             result = self.planner.execute_blueprint(blueprint)
-            status = result.get("status", "unknown")
-            task_results = result.get("results", [])
-            lines: list[str] = []
-            lines.append(f"*Blueprint*: `{blueprint.plan_id}`")
-            lines.append(f"*Status*: {status}")
+        except Exception as exc:  # noqa: BLE001
+            print(traceback.format_exc(), flush=True)
+            result = {"status": "failed", "error": str(exc), "results": []}
+
+        status = result.get("status", "unknown")
+        last_error = result.get("error")
+        task_results = result.get("results", [])
+
+        # Pull repo / branch / completed_steps from the live checkpoint.
+        repo = "."
+        branch = ""
+        completed_steps: list[str] = []
+        try:
+            from core.studio_checkpoint import StudioCheckpoint
+
+            cp = StudioCheckpoint.load()
+            if cp is not None:
+                repo = cp.repo
+                branch = cp.branch
+                completed_steps = list(cp.completed_steps)
+                if cp.last_error:
+                    last_error = cp.last_error
+        except Exception:  # noqa: BLE001
+            pass
+
+        lines: list[str] = []
+        lines.append(f"*Blueprint*: `{blueprint.plan_id}`")
+        lines.append(f"*Status*: {status}")
+        lines.append(f"*Repo*: {repo}")
+        lines.append(f"*Branch*: {branch or '—'}")
+        lines.append(f"*Completed steps*: {len(completed_steps)}")
+        for step in completed_steps[:10]:
+            lines.append(f"  • {step}")
+        if last_error:
+            lines.append(f"*Last error*: {last_error}")
+        lines.append("")
+        lines.append("*Tasks:*")
+        if task_results:
             for tr in task_results:
                 lines.append(
                     f"• Task {tr.get('task', '?')}: {tr.get('title', 'unknown')}"
                 )
                 if "qa" in tr:
                     for q in tr["qa"]:
-                        lines.append(f"  QA {q.get('name', '?')}: {q.get('status', '?')}")
-            if "error" in result:
-                lines.append(f"*Error*: {result['error']}")
-            summary = "\n".join(lines)
+                        lines.append(
+                            f"  QA {q.get('name', '?')}: {q.get('status', '?')}"
+                        )
+        else:
+            lines.append("  (none)")
+
+        summary = "\n".join(lines)
+        try:
             self._reply_text(chat_id, summary, message_id)
-        except Exception as exc:
-            tb = traceback.format_exc()
-            print(tb, flush=True)
-            self._reply_text(
-                chat_id, f"❌ Execution error:\n```\n{tb}\n```", message_id
-            )
+        except Exception as reply_exc:  # noqa: BLE001
+            print(f"❌ Failed to send Telegram completion summary: {reply_exc}", flush=True)
 
     def _handle_status(self, msg: Dict[str, Any]) -> None:
         """Handle /status command - report live checkpoint status."""
