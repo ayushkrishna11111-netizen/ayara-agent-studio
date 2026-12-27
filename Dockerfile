@@ -11,4 +11,6 @@ COPY . .
 
 EXPOSE 8000
 
-CMD ["python", "start_all.py"]
+ENV AYARA_HOST=0.0.0.0
+
+CMD ["python", "studio_ui.py"]

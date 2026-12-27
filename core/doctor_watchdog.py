@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 from core.red_team_auditor import run_red_team_audit
@@ -20,7 +21,7 @@ def run_pytest_in_dir(workdir: Path) -> tuple[bool, str]:
     """Run pytest in *workdir* and return (success_bool, stdout_stderr)."""
     try:
         res = subprocess.run(
-            ["python", "-m", "pytest", "-v"],
+            [sys.executable, "-m", "pytest", "-v"],
             cwd=str(workdir),
             capture_output=True,
             text=True,
