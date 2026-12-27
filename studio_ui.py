@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
@@ -26,7 +27,7 @@ from urllib.parse import urlparse
 from core.repo_connector import prepare_target_repo
 from core.studio_orchestrator import run_studio_goal
 
-HOST = "127.0.0.1"
+HOST = os.getenv("AYARA_HOST", "127.0.0.1")
 PORT = 8000
 OUTPUTS_DIR = Path("outputs")
 OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)

@@ -15,6 +15,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -368,7 +369,7 @@ class _Tester:
         env["PYTHONPATH"] = str(self.repo_root) + os.pathsep + env.get("PYTHONPATH", "")
         try:
             result = subprocess.run(
-                ["python", "-m", "pytest", "-v"],
+                [sys.executable, "-m", "pytest", "-v"],
                 cwd=str(self.repo_root),
                 capture_output=True,
                 text=True,
@@ -432,7 +433,7 @@ class _Tester:
         # Re-run pytest now that a test file exists.
         try:
             result = subprocess.run(
-                ["python", "-m", "pytest", "-v"],
+                [sys.executable, "-m", "pytest", "-v"],
                 cwd=str(self.repo_root),
                 capture_output=True,
                 text=True,

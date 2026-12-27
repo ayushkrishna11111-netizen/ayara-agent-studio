@@ -8,6 +8,7 @@ from typing import Optional
 import httpx
 import pytest
 
+import core.brain_router as brain_router
 from core.brain_router import ask_brain, FAST_ROLES, DEEP_ROLES, ALL_ROLES
 
 
@@ -55,6 +56,14 @@ def mock_client(monkeypatch):
     def factory(responses):
         client = MockClient(responses)
         monkeypatch.setattr("httpx.Client", lambda *a, **kw: client)
+        for chain_name in ("FAST_CHAIN", "DEEP_CHAIN"):
+            chain = getattr(brain_router, chain_name)
+            monkeypatch.setattr(
+                brain_router,
+                chain_name,
+                [(name, model, url, key_pool or ["test-key"])
+                 for name, model, url, key_pool in chain],
+            )
         return client
 
     return factory

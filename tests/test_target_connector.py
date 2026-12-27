@@ -44,7 +44,7 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
 
 def _init_git_repo(repo: Path, commit: bool = True) -> None:
     """Initialize a git repo with an identity and an initial README commit."""
-    _git(repo, "init")
+    _git(repo, "init", "-b", "main")
     _git(repo, "config", "user.email", "studio@test.local")
     _git(repo, "config", "user.name", "studio-test")
     (repo / "README.md").write_text("# target repo\n")
